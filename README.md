@@ -92,3 +92,12 @@ python -m scripts.generate_synthetic_dataset --product metal-washer --good 20 --
 ```bash
 python -m pytest -q
 ```
+
+---
+
+## Contributors
+
+| Contributor | Role |
+| :--- | :--- |
+| **Harsh Javeri** ([@harshjaveri](https://github.com/harshjaveri)) | Software, AI Vision Pipeline & System Integration |
+| **Arpan Topiwala** | Hardware, Conveyor Assembly & ESP32 Electronics |
