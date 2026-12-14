@@ -53,5 +53,5 @@ extracted_frames/
 .DS_Store
 Thumbs.db
 
-# Streamlit secrets & local overrides
-.streamlit/
+# Streamlit secrets & local overrides (keep theme config.toml tracked)
+.streamlit/secrets.toml
