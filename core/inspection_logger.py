@@ -8,6 +8,7 @@ This data feeds the dashboard analytics and provides an audit trail.
 from __future__ import annotations
 
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -44,6 +45,8 @@ class InspectionLogger:
                 "confidence": record.prediction.confidence,
                 "probabilities": record.prediction.probabilities,
             }
+            if record.prediction.detections is not None:
+                prediction_dict["detections"] = [asdict(d) for d in record.prediction.detections]
 
         self.metadata_store.save_inspection(
             inspection_id=record.inspection_id,

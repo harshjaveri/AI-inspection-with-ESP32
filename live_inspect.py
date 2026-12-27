@@ -24,6 +24,7 @@ from typing import Optional
 logging.getLogger().setLevel(logging.WARNING)
 
 from app_factory import create_app
+from core.detection_overlay import draw_detections
 from core.hardware_controller import HardwareController
 
 
@@ -81,6 +82,28 @@ def draw_target_reticle(frame: np.ndarray, x1: int, y1: int, x2: int, y2: int, c
         cv2.putText(frame, label, (x1 + 10, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 1, cv2.LINE_AA)
 
 
+def inspect_frame(app, frame: np.ndarray, product_id: str, model_id: str, **thresholds):
+    """
+    Locate and classify the product in a BGR frame.
+
+    YOLO item models find the product themselves; every other model relies on
+    contour detection for presence. Thresholds apply to non-YOLO models only.
+
+    Returns:
+        (is_present, contour_box or None, InspectionRecord)
+    """
+    model = app.model_registry.get_model(model_id)
+    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    if model.model_type == "yolo":
+        rec = app.inspection_engine.inspect_image(product_id, rgb, model_id)
+        if model.training_config.yolo_mode == "item":
+            return rec.prediction.label != "NONE", None, rec
+        return detect_pen_presence(frame)[0], None, rec
+    is_present, box = detect_pen_presence(frame)
+    rec = app.inspection_engine.inspect_image(product_id, rgb, model_id, **thresholds) if is_present else None
+    return is_present, box, rec
+
+
 def run_single_image(app, img_path: str, product_id: str, model_id: str, hw_controller: Optional[HardwareController] = None):
     """Inspect a single image and display result."""
     frame = cv2.imread(img_path)
@@ -88,11 +111,9 @@ def run_single_image(app, img_path: str, product_id: str, model_id: str, hw_cont
         print(f"Error: Could not read image '{img_path}'")
         sys.exit(1)
 
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
     print(f"Inspecting '{img_path}' with model '{model_id}'...")
     
-    is_present, best_box = detect_pen_presence(frame)
-    rec = app.inspection_engine.inspect_image(product_id, rgb, model_id)
+    is_present, best_box, rec = inspect_frame(app, frame, product_id, model_id)
 
     if not is_present or rec.decision.value == "REVIEW":
         verdict = "NO PEN DETECTED"
@@ -107,7 +128,7 @@ def run_single_image(app, img_path: str, product_id: str, model_id: str, hw_cont
         color = (0, 0, 230)
         detail = f"Defect Score: {rec.prediction.defect_score:.1%}"
 
-    if hw_controller and hw_controller.is_connected:
+    if hw_controller and hw_controller.is_connected and rec is not None:
         if rec.decision.value == "PASS":
             hw_controller.send_verdict("PASS", rec.prediction.confidence)
         elif rec.decision.value == "REJECT":
@@ -119,6 +140,8 @@ def run_single_image(app, img_path: str, product_id: str, model_id: str, hw_cont
     cv2.rectangle(overlay, (20, 20), (min(w - 20, 560), 120), (20, 20, 20), -1)
     cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
 
+    if rec is not None and rec.prediction.detections:
+        draw_detections(frame, rec.prediction.detections)
     if best_box is not None and is_present and rec.decision.value != "REVIEW":
         cv2.drawContours(frame, [best_box], 0, color, 2)
 
@@ -190,6 +213,7 @@ def run_live_stream(app, product_id: str, model_id: str, hw_controller: Optional
     last_printed_verdict = ""
     color = (0, 165, 255)  # Amber
     active_box = None
+    detections = []
     snap_feedback = ""
     snap_timer = 0
     prev_time = time.time()
@@ -204,6 +228,7 @@ def run_live_stream(app, product_id: str, model_id: str, hw_controller: Optional
             continue
 
         frame_count += 1
+        raw_frame = frame.copy()  # HUD is drawn on `frame`; training samples must stay clean
         now = time.time()
         fps = 0.9 * fps + 0.1 * (1.0 / max(now - prev_time, 0.001))
         prev_time = now
@@ -215,22 +240,18 @@ def run_live_stream(app, product_id: str, model_id: str, hw_controller: Optional
         # Inspect every 3rd frame to ensure 30+ FPS video smoothness, or immediately upon IR sensor trigger
         if force_inspect or frame_count % 3 == 0:
             try:
-                is_present, detected_box = detect_pen_presence(frame)
-                
+                # Use calibrated thresholds (0.65) for robust cross-brand pen generalization
+                is_present, detected_box, rec = inspect_frame(
+                    app, frame, product_id, model_id, pass_threshold=0.65, reject_threshold=0.65
+                )
+                detections = (rec.prediction.detections or []) if is_present else []
+
                 if not is_present:
                     verdict = "NO PEN DETECTED"
                     verdict_detail = "Place pen in camera view"
                     color = (0, 165, 255)  # Industrial Amber
                     active_box = None
                 else:
-                    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    # Use calibrated thresholds (0.65) for robust cross-brand pen generalization
-                    rec = app.inspection_engine.inspect_image(
-                        product_id, rgb, model_id,
-                        pass_threshold=0.65,
-                        reject_threshold=0.65
-                    )
-                    
                     if rec.decision.value == "REVIEW":
                         verdict = "NO PEN DETECTED"
                         verdict_detail = "Align pen clearly with camera"
@@ -263,6 +284,7 @@ def run_live_stream(app, product_id: str, model_id: str, hw_controller: Optional
                 verdict_detail = str(e)[:30]
                 color = (0, 165, 255)
                 active_box = None
+                detections = []
 
         h, w = frame.shape[:2]
 
@@ -276,6 +298,7 @@ def run_live_stream(app, product_id: str, model_id: str, hw_controller: Optional
         # Draw contour tracking polygon around detected pen
         if active_box is not None:
             cv2.drawContours(frame, [active_box], 0, color, 2)
+        draw_detections(frame, detections)
 
         # Draw semi-transparent header HUD
         hud_h = 75
@@ -310,18 +333,18 @@ def run_live_stream(app, product_id: str, model_id: str, hw_controller: Optional
                 hw_trigger_event.set()
                 print("Manual hardware trigger activated.")
         elif key == ord('g') or key == ord('G'):  # Add new GOOD brand sample
-            good_dir = Path("data/products/ballpoint-pen/good")
+            good_dir = Path("data/products") / product_id / "good"
             good_dir.mkdir(parents=True, exist_ok=True)
             fname = f"sample_user_good_{int(time.time()*1000)}.png"
-            cv2.imwrite(str(good_dir / fname), frame)
+            cv2.imwrite(str(good_dir / fname), raw_frame)
             snap_feedback = f"+GOOD SAMPLE SAVED: {fname}"
             snap_timer = 50
             print(f"Added new GOOD (Capped) training sample: {fname}")
         elif key == ord('b') or key == ord('B'):  # Add new BAD brand sample
-            bad_dir = Path("data/products/ballpoint-pen/bad")
+            bad_dir = Path("data/products") / product_id / "bad"
             bad_dir.mkdir(parents=True, exist_ok=True)
             fname = f"sample_user_bad_{int(time.time()*1000)}.png"
-            cv2.imwrite(str(bad_dir / fname), frame)
+            cv2.imwrite(str(bad_dir / fname), raw_frame)
             snap_feedback = f"+BAD SAMPLE SAVED: {fname}"
             snap_timer = 50
             print(f"Added new BAD (Uncapped) training sample: {fname}")
@@ -341,6 +364,7 @@ def main():
     import argparse
     parser = argparse.ArgumentParser(description="Live camera or single image visual inspection.")
     parser.add_argument("--product", type=str, default=None, help="Product ID (e.g. ballpoint-pen).")
+    parser.add_argument("--model", type=str, default=None, help="Model ID (default: newest YOLO, else newest classifier).")
     parser.add_argument("--esp32", action="store_true", help="Enable ESP32 hardware sorting controller.")
     parser.add_argument("--port", type=str, default=None, help="ESP32 COM port (e.g. COM3).")
     parser.add_argument("--simulate-esp32", action="store_true", help="Run ESP32 sorting in simulation mode.")
@@ -373,14 +397,14 @@ def main():
         print(f"  python -m scripts.train_cli --product {product_id} --epochs 5")
         sys.exit(1)
 
-    # Prefer fast classifier for ultra-low latency, or default to first model
-    model_id = None
-    for m in models:
-        if m.model_type == "classifier":
-            model_id = m.model_id
-            break
+    # list_models is newest first
+    model_id = args.model
+    if model_id and model_id not in {m.model_id for m in models}:
+        print(f"Error: '{model_id}' is not a model of '{product_id}'. Available: {', '.join(m.model_id for m in models)}")
+        sys.exit(1)
     if not model_id:
-        model_id = models[0].model_id
+        rank = {"yolo": 0, "classifier": 1}
+        model_id = min(models, key=lambda m: rank.get(m.model_type, 2)).model_id
     print(f"Loaded Product: '{product_id}' | Model: '{model_id}'")
 
     # Connect ESP32 Hardware Controller if requested

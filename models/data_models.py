@@ -177,6 +177,7 @@ class TrainingConfig:
     test_split: float = 0.2
     augmentation: bool = True
     threshold: float = 0.85
+    yolo_mode: str = ""              # "item" | "defect" (YOLO models only)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -199,6 +200,8 @@ class TrainingMetrics:
     val_loss: float = 0.0               # Best validation loss from validation split
     loss_history: list[float] = field(default_factory=list)
     val_loss_history: list[float] = field(default_factory=list)
+    map50: Optional[float] = None       # YOLO box mAP@0.5 on the test split
+    map50_95: Optional[float] = None    # YOLO box mAP@0.5:0.95 on the test split
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -222,7 +225,7 @@ class ModelInfo:
     training_config: Optional[TrainingConfig] = None
     metrics: Optional[TrainingMetrics] = None
     dataset_snapshot: Optional[DatasetInfo] = None
-    model_type: str = "classifier"   # "classifier" | "anomaly"
+    model_type: str = "classifier"   # "classifier" | "anomaly" | "yolo"
     _threshold: float = 0.85
 
     @property
@@ -275,14 +278,24 @@ class ModelInfo:
 # ── Inspection ────────────────────────────────────────────────
 
 @dataclass
+class Detection:
+    """One YOLO box in original-image pixels."""
+    label: str
+    confidence: float
+    box: tuple[float, float, float, float]   # x1, y1, x2, y2
+    is_defect: bool
+
+
+@dataclass
 class PredictionResult:
-    """Raw output from the classifier or anomaly detector."""
-    label: str                       # "GOOD" or "BAD"
+    """Raw output from the classifier, anomaly detector or YOLO."""
+    label: str                       # "GOOD", "BAD", or "NONE" (YOLO found no product)
     confidence: float                # 0.0 – 1.0
     probabilities: dict[str, float] = field(default_factory=dict)
     # e.g. {"GOOD": 0.947, "BAD": 0.053}
     anomaly_score: Optional[float] = None
     heatmap: Optional[list[list[float]]] = None
+    detections: Optional[list[Detection]] = None   # YOLO only
 
     @property
     def defect_score(self) -> float:

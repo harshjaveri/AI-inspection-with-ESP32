@@ -18,6 +18,7 @@ from config.logging_config import get_logger
 from core.decision_engine import DecisionEngine
 from core.inference_engine import InferenceEngine
 from core.model_registry import ModelRegistry
+from ml.yolo_detector import decision_cutoffs
 from models.data_models import InspectionRecord
 from models.enums import InspectionResult
 
@@ -99,11 +100,14 @@ class InspectionEngine:
             if reject_threshold is not None
             else getattr(active_model, "threshold", self.decision_engine.reject_threshold)
         )
-        eff_pass = (
-            pass_threshold
-            if pass_threshold is not None
-            else self.decision_engine.pass_threshold
-        )
+        if pass_threshold is not None:
+            eff_pass = pass_threshold
+        elif active_model.model_type == "yolo":
+            # Box confidences are not softmax probabilities; use the cutoff
+            # calibrated for this model on its validation split.
+            eff_pass, _ = decision_cutoffs(active_model.training_config.yolo_mode, eff_reject)
+        else:
+            eff_pass = self.decision_engine.pass_threshold
 
         # 5. Delegate verdict to dedicated DecisionEngine
         verdict = self.decision_engine.decide(

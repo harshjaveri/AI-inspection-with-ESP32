@@ -4,6 +4,8 @@ CLI entry point for training a model.
 Usage:
     python -m scripts.train_cli --product metal-washer
     python -m scripts.train_cli --product metal-washer --epochs 30 --backbone efficientnet_b0
+    python -m scripts.train_cli --product metal-washer --type yolo --epochs 50
+    python -m scripts.train_cli --product metal-washer --type yolo --yolo-mode defect
 """
 
 from __future__ import annotations
@@ -35,18 +37,23 @@ def main() -> None:
         "--product", required=True,
         help="Product ID (slug) to train a model for."
     )
-    parser.add_argument("--epochs", type=int, default=20, help="Number of epochs.")
-    parser.add_argument("--batch-size", type=int, default=32, help="Batch size.")
+    parser.add_argument("--epochs", type=int, default=None, help="Number of epochs (default: 20, YOLO 50).")
+    parser.add_argument("--batch-size", type=int, default=None, help="Batch size (default: 32, YOLO 8).")
     parser.add_argument("--lr", type=float, default=1e-3, help="Learning rate.")
-    parser.add_argument("--image-size", type=int, default=224, help="Image size.")
+    parser.add_argument("--image-size", type=int, default=None, help="Image size (default: 224, YOLO 640).")
     parser.add_argument(
         "--backbone", default="resnet18",
         help="timm backbone name (e.g. resnet18, efficientnet_b0)."
     )
     parser.add_argument(
-        "--type", choices=["classifier", "anomaly"], default="classifier",
-        help="Model type to train: 'classifier' (supervised) or 'anomaly' (unsupervised PatchCore)."
+        "--type", choices=["classifier", "anomaly", "yolo"], default="classifier",
+        help="Model type to train: 'classifier' (supervised), 'anomaly' (unsupervised PatchCore) or 'yolo' (detection)."
     )
+    parser.add_argument(
+        "--yolo-mode", choices=["item", "defect"], default="item",
+        help="item: box each product as good/bad (auto-labelled). defect: box the defects (needs labels/)."
+    )
+    parser.add_argument("--weights", default="yolo11n.pt", help="YOLO starting weights.")
     parser.add_argument("--device", default="auto", help="Device (auto/cuda/mps/cpu).")
     parser.add_argument("--train-split", type=float, default=0.8, help="Train split ratio (default: 0.8).")
     parser.add_argument("--val-split", type=float, default=0.0, help="Validation split ratio (default: 0.0).")
@@ -57,6 +64,10 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    is_yolo = args.type == "yolo"
+    args.epochs = args.epochs or (50 if is_yolo else 20)
+    args.batch_size = args.batch_size or (8 if is_yolo else 32)
+    args.image_size = args.image_size or (640 if is_yolo else 224)
 
     # Create app
     settings = AppSettings(
@@ -96,6 +107,20 @@ def main() -> None:
                 backbone=args.backbone,
                 image_size=args.image_size,
             )
+        elif is_yolo:
+            print(f"\nTraining YOLO detector ({args.yolo_mode} mode, {args.weights}, "
+                  f"{args.epochs} epochs, {args.image_size}px)...")
+            model_info = app.training_engine.train_yolo(
+                product_id=args.product,
+                mode=args.yolo_mode,
+                weights=args.weights,
+                epochs=args.epochs,
+                image_size=args.image_size,
+                batch_size=args.batch_size,
+            )
+            if args.yolo_mode == "item":
+                preview = dataset_info.good_dir.parent / "yolo_dataset" / "autolabel_preview.jpg"
+                print(f"\nCheck the automatic boxes: {preview}")
         else:
             config = TrainingConfig(
                 epochs=args.epochs,
@@ -132,6 +157,10 @@ def main() -> None:
             print(f"   Recall:       {m.recall:.4f}")
             print(f"   F1 Score:     {m.f1_score:.4f}")
             print(f"   Confusion:    {m.confusion_matrix}")
+            if m.map50 is not None:
+                print(f"   Box mAP50:    {m.map50:.4f}")
+                print(f"   Box mAP50-95: {m.map50_95:.4f}")
+                print(f"   Threshold:    {model_info.threshold:.2f} (calibrated on val)")
 
     except ValueError as e:
         print(f"\nTraining failed: {e}")

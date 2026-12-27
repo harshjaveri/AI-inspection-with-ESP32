@@ -120,7 +120,7 @@ def render_live_inspection(app, product_id: str) -> None:
             sel_name = st.selectbox(
                 "Live Inspection Model",
                 options=list(model_options.keys()),
-                index=len(model_options) - 1,
+                index=0,
                 key=f"live_model_sel_{product_id}",
             )
             selected_model: ModelInfo = model_options[sel_name]

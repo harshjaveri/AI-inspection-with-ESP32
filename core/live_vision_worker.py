@@ -20,6 +20,7 @@ from typing import Any, Optional, Tuple
 import cv2
 import numpy as np
 
+from core.detection_overlay import draw_detections
 from live_inspect import draw_target_reticle
 
 logger = logging.getLogger("inspection_platform.core.live_vision_worker")
@@ -210,6 +211,7 @@ class LiveVisionWorker:
             "detail": "Loading GPU model",
             "color": (0, 165, 255),
             "active_box": None,
+            "detections": [],
             "last_sort_event": None,
         }
         self._latest_summary: dict[str, Any] = {
@@ -355,6 +357,7 @@ class LiveVisionWorker:
         last_sort_time = 0.0
         item_latched = False
         last_infer_time = 0.0
+        yolo_mode_cache: dict[str, str] = {}
 
         while not self._stop_event.is_set():
             with self._state_lock:
@@ -388,7 +391,23 @@ class LiveVisionWorker:
 
             last_infer_time = now
             try:
-                is_present, detected_box = detect_object_presence(raw_frame, product_id)
+                if model_id not in yolo_mode_cache:
+                    info = self.app.model_registry.get_model(model_id)
+                    yolo_mode_cache[model_id] = info.training_config.yolo_mode if info.model_type == "yolo" else ""
+                yolo_mode = yolo_mode_cache[model_id]
+
+                rec = None
+                if yolo_mode:
+                    # YOLO letterboxes internally, so it gets the full undistorted frame.
+                    with self._inference_lock:
+                        rec = self.app.inspection_engine.inspect_image(
+                            product_id, cv2.cvtColor(raw_frame, cv2.COLOR_BGR2RGB), model_id
+                        )
+                if yolo_mode == "item":
+                    is_present, detected_box = rec.prediction.label != "NONE", None
+                else:
+                    is_present, detected_box = detect_object_presence(raw_frame, product_id)
+                detections = rec.prediction.detections if yolo_mode else []
                 if not is_present and not hw_triggered:
                     item_latched = False
                     with self._state_lock:
@@ -397,18 +416,20 @@ class LiveVisionWorker:
                             "detail": f"Place {product_id} in view",
                             "color": (0, 165, 255),
                             "active_box": None,
+                            "detections": [],
                         })
                 else:
-                    # Fast OpenCV resize to 256x256 before PIL/PyTorch cuts CPU preprocess latency
-                    small_rgb = cv2.cvtColor(cv2.resize(raw_frame, (256, 256)), cv2.COLOR_BGR2RGB)
-                    with self._inference_lock:
-                        rec = self.app.inspection_engine.inspect_image(
-                            product_id,
-                            small_rgb,
-                            model_id,
-                            pass_threshold=0.65,
-                            reject_threshold=0.65,
-                        )
+                    if rec is None:
+                        # Fast OpenCV resize to 256x256 before PIL/PyTorch cuts CPU preprocess latency
+                        small_rgb = cv2.cvtColor(cv2.resize(raw_frame, (256, 256)), cv2.COLOR_BGR2RGB)
+                        with self._inference_lock:
+                            rec = self.app.inspection_engine.inspect_image(
+                                product_id,
+                                small_rgb,
+                                model_id,
+                                pass_threshold=0.65,
+                                reject_threshold=0.65,
+                            )
 
                     good_lbl, bad_lbl = format_product_verdict(product_id)
 
@@ -419,9 +440,11 @@ class LiveVisionWorker:
                                 "detail": f"Conf: {rec.prediction.confidence:.0%}",
                                 "color": (0, 165, 255),
                                 "active_box": None,
+                                "detections": detections,
                             })
                     elif rec.decision.value == "PASS" or (
-                        hw_triggered and rec.prediction.label == "GOOD"
+                        # A YOLO item below its cutoff is never passed on a trigger.
+                        hw_triggered and not yolo_mode and rec.prediction.label == "GOOD"
                     ):
                         should_sort = hw_triggered or (
                             sort_mode == "Continuous Cooldown"
@@ -442,9 +465,12 @@ class LiveVisionWorker:
                                 "detail": f"Conf: {rec.prediction.confidence:.0%}",
                                 "color": (0, 220, 0),
                                 "active_box": detected_box,
+                                "detections": detections,
                                 "last_sort_event": last_sort_event,
                             })
                     else:
+                        # Triggered but unsure or empty: reject to be safe, without claiming a defect.
+                        fail_lbl = bad_lbl if rec.decision.value == "REJECT" or not yolo_mode else "UNSURE - REJECTED"
                         should_sort = hw_triggered or (
                             sort_mode == "Continuous Cooldown"
                             and not item_latched
@@ -456,14 +482,15 @@ class LiveVisionWorker:
                                 self.app.inspection_logger.log_inspection(rec)
                             last_sort_time = now
                             item_latched = True
-                            last_sort_event = f"{time.strftime('%H:%M:%S')} | {bad_lbl} ({rec.prediction.defect_score:.0%})"
+                            last_sort_event = f"{time.strftime('%H:%M:%S')} | {fail_lbl} ({rec.prediction.defect_score:.0%})"
 
                         with self._state_lock:
                             self._ai_state.update({
-                                "verdict": bad_lbl,
+                                "verdict": fail_lbl,
                                 "detail": f"Defect: {rec.prediction.defect_score:.0%}",
                                 "color": (0, 0, 240),
                                 "active_box": detected_box,
+                                "detections": detections,
                                 "last_sort_event": last_sort_event,
                             })
             except Exception as exc:
@@ -542,11 +569,13 @@ class LiveVisionWorker:
                 rw, rh = int(w * 0.65), int(h * 0.55)
                 rx1, ry1 = (w - rw) // 2, (h - rh) // 2
                 rx2, ry2 = rx1 + rw, ry1 + rh
-                reticle_label = "INSPECTION ZONE" if active_box is None else "OBJECT TRACKED"
+                detections = ai_snapshot["detections"]
+                reticle_label = "INSPECTION ZONE" if active_box is None and not detections else "OBJECT TRACKED"
                 draw_target_reticle(hud, rx1, ry1, rx2, ry2, color, reticle_label)
 
                 if active_box is not None:
                     cv2.drawContours(hud, [active_box], 0, color, 2)
+                draw_detections(hud, detections)
 
                 hud_h = 64
                 overlay = hud.copy()

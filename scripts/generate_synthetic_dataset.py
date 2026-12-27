@@ -16,10 +16,19 @@ from __future__ import annotations
 import argparse
 import math
 import random
+import cv2
 from PIL import Image, ImageDraw, ImageFilter
 import numpy as np
 
 from app_factory import create_app
+from ml.yolo_dataset import to_yolo_line
+
+
+DEFECT_TYPES = {
+    "metal-washer": ["scratch", "rust", "crack", "dent"],
+    "pcb-board": ["solder_bridge", "burnt_spot", "scratched_trace"],
+    "solar-cell": ["microcrack", "dead_spot", "broken_busbar"],
+}
 
 
 def create_metallic_texture(size: int = 300) -> Image.Image:
@@ -30,7 +39,7 @@ def create_metallic_texture(size: int = 300) -> Image.Image:
     return img.convert('RGB')
 
 
-def draw_metal_washer(is_bad: bool, size: int = 300) -> Image.Image:
+def draw_metal_washer(is_bad: bool, size: int = 300, defect: str | None = None) -> Image.Image:
     """Draw a synthetic metal washer image."""
     img = create_metallic_texture(size)
     draw = ImageDraw.Draw(img)
@@ -56,7 +65,7 @@ def draw_metal_washer(is_bad: bool, size: int = 300) -> Image.Image:
     draw = ImageDraw.Draw(img)
 
     if is_bad:
-        defect_type = random.choice(["scratch", "rust", "crack", "dent"])
+        defect_type = defect or random.choice(DEFECT_TYPES["metal-washer"])
         if defect_type == "scratch":
             # Draw bright metallic scratch lines across body
             for _ in range(random.randint(2, 5)):
@@ -91,7 +100,7 @@ def draw_metal_washer(is_bad: bool, size: int = 300) -> Image.Image:
     return img
 
 
-def draw_pcb_board(is_bad: bool, size: int = 300) -> Image.Image:
+def draw_pcb_board(is_bad: bool, size: int = 300, defect: str | None = None) -> Image.Image:
     """Draw a synthetic PCB board image."""
     img = Image.new('RGB', (size, size), (15, 85, 45))  # Classic PCB green
     draw = ImageDraw.Draw(img)
@@ -113,7 +122,7 @@ def draw_pcb_board(is_bad: bool, size: int = 300) -> Image.Image:
             draw.line([p1, (p2[0], p1[1]), p2], fill=(40, 130, 75), width=3)
 
     if is_bad:
-        defect = random.choice(["solder_bridge", "burnt_spot", "scratched_trace"])
+        defect = defect or random.choice(DEFECT_TYPES["pcb-board"])
         if defect == "solder_bridge":
             # Accidental solder blob connecting 2 pads
             if len(pads) >= 2:
@@ -131,7 +140,7 @@ def draw_pcb_board(is_bad: bool, size: int = 300) -> Image.Image:
     return img
 
 
-def draw_solar_cell(is_bad: bool, size: int = 300) -> Image.Image:
+def draw_solar_cell(is_bad: bool, size: int = 300, defect: str | None = None) -> Image.Image:
     """Draw a synthetic solar cell image."""
     img = Image.new('RGB', (size, size), (20, 50, 120))  # Solar blue
     draw = ImageDraw.Draw(img)
@@ -145,7 +154,7 @@ def draw_solar_cell(is_bad: bool, size: int = 300) -> Image.Image:
         draw.line([(10, y), (size - 10, y)], fill=(120, 150, 200), width=1)
 
     if is_bad:
-        defect = random.choice(["microcrack", "dead_spot", "broken_busbar"])
+        defect = defect or random.choice(DEFECT_TYPES["solar-cell"])
         if defect == "microcrack":
             # Zig-zag white crack
             x, y = random.randint(40, size - 40), random.randint(40, size - 40)
@@ -175,6 +184,37 @@ PRODUCT_DRAWERS = {
 }
 
 
+def draw_labelled_defect(product_id: str) -> tuple[Image.Image, str, list[str]]:
+    """
+    Draw a defective part and its true YOLO boxes.
+
+    The part is drawn twice from one seed, clean and defective; whatever pixels
+    differ are the defect. Returns (image, defect type, YOLO label lines).
+    """
+    drawer = PRODUCT_DRAWERS[product_id]
+    names = DEFECT_TYPES[product_id]
+    defect = random.choice(names)
+    while True:
+        seed = random.randrange(2**32)
+        images = []
+        for is_bad in (False, True):
+            random.seed(seed)
+            np.random.seed(seed)
+            images.append(drawer(is_bad, defect=defect) if is_bad else drawer(False))
+        random.seed(seed + 1)
+        clean, bad = (np.asarray(i, dtype=np.int16) for i in images)
+        mask = (np.abs(bad - clean).max(axis=2) > 12).astype(np.uint8)
+        mask = cv2.dilate(mask, np.ones((7, 7), np.uint8))
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+        h, w = mask.shape
+        lines = [
+            to_yolo_line(names.index(defect), (x, y, x + bw, y + bh), w, h)
+            for x, y, bw, bh, area in stats[1:] if area >= 80
+        ]
+        if lines:  # a defect can land invisibly, e.g. a crack inside the hole
+            return images[1], defect, lines
+
+
 def generate_dataset_for_product(
     app,
     product_id: str,
@@ -191,7 +231,7 @@ def generate_dataset_for_product(
             description=f"Automated visual quality control for {display_name}."
         )
 
-    drawer = PRODUCT_DRAWERS.get(product_id, draw_metal_washer)
+    drawer = PRODUCT_DRAWERS[product_id]
     print(f"Generating synthetic dataset for product '{product.id}' ({product.name})...")
 
     # Generate Good images
@@ -201,10 +241,14 @@ def generate_dataset_for_product(
         app.dataset_mgr.add_image(product.id, "GOOD", img, filename)
 
     # Generate Bad images
+    labels_dir = app.dataset_mgr.file_storage.get_product_root(product.id) / "labels"
+    labels_dir.mkdir(parents=True, exist_ok=True)
+    (labels_dir / "classes.txt").write_text("\n".join(DEFECT_TYPES[product_id]), encoding="utf-8")
     for i in range(1, bad_count + 1):
-        img = drawer(is_bad=True)
+        img, _, lines = draw_labelled_defect(product_id)
         filename = f"bad_sample_{i:03d}.png"
         app.dataset_mgr.add_image(product.id, "BAD", img, filename)
+        (labels_dir / f"bad_sample_{i:03d}.txt").write_text("\n".join(lines), encoding="utf-8")
 
     summary = app.dataset_mgr.get_dataset_summary(product.id)
     print(f"[OK] Product '{product.id}': Total {summary.total_images} images (GOOD: {summary.good_count}, BAD: {summary.bad_count}).")

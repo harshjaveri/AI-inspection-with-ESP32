@@ -22,8 +22,13 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+import cv2
+
 from app_factory import create_app
 from config.settings import AppSettings
+from core.detection_overlay import draw_detections
+from ml.yolo_dataset import read_image
+from ml.yolo_detector import decision_cutoffs
 
 
 def main() -> None:
@@ -46,6 +51,7 @@ def main() -> None:
         "--model-id", type=str, default=None,
         help="Specific model ID to use (defaults to latest)."
     )
+    parser.add_argument("--save-dir", default=None, help="Save images with YOLO boxes drawn here.")
     parser.add_argument("--device", default="auto", help="Device (auto/cuda/mps/cpu).")
     parser.add_argument("--data-root", default="data", help="Data root directory.")
 
@@ -75,6 +81,12 @@ def main() -> None:
             sys.exit(1)
         model_id = latest.model_id
 
+    model_info = app.model_registry.get_model(model_id)
+    # YOLO confidences need the model's own calibrated cutoff, not the softmax defaults
+    cutoffs = (None, None)
+    if model_info.model_type == "yolo":
+        cutoffs = decision_cutoffs(model_info.training_config.yolo_mode, model_info.threshold)
+
     print(f"\nLoading model: {model_id}")
     app.inference_engine.load_model(model_id)
 
@@ -101,7 +113,7 @@ def main() -> None:
 
     for img_path in images:
         prediction = app.inference_engine.predict(img_path)
-        decision = app.decision_engine.decide(prediction)
+        decision = app.decision_engine.decide(prediction, *cutoffs)
 
         summary[decision.value] += 1
 
@@ -119,6 +131,14 @@ def main() -> None:
             f"  {tag:8s} {img_path.name:40s} -> "
             f"{prediction.label} ({prediction.confidence:.1%})"
         )
+        for d in prediction.detections or []:
+            if d.confidence >= 0.25:
+                print(f"           {d.label} {d.confidence:.1%} at {[round(v) for v in d.box]}")
+        if args.save_dir and prediction.detections is not None:
+            out_dir = Path(args.save_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            annotated = draw_detections(read_image(img_path), prediction.detections)
+            cv2.imencode(".jpg", annotated)[1].tofile(str(out_dir / f"{img_path.stem}_yolo.jpg"))
 
     # Summary
     total = len(images)

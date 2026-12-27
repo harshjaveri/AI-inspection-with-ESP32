@@ -9,23 +9,29 @@ The user (or UI) calls train() with a product_id and gets back a ModelInfo.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Callable, Optional
 
 import torch
+from PIL import Image
+from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader
 from torchvision.datasets import ImageFolder
 
 from config.logging_config import get_logger
 from core.dataset_manager import DatasetManager
 from core.dataset_validator import DatasetValidator
+from core.decision_engine import DecisionEngine
 from core.model_registry import ModelRegistry
 from ml.classifier import BinaryClassifier
 from ml.evaluator import Evaluator
 from ml.trainer import Trainer
 from ml.transforms import get_train_transforms, get_val_transforms
 from ml.utils import select_device
+from ml.yolo_detector import decision_cutoffs
 from models.data_models import ModelInfo, TrainingConfig, TrainingMetrics
+from models.enums import InspectionResult
 
 logger = get_logger(__name__)
 
@@ -328,6 +334,170 @@ class TrainingEngine:
 
         _report("register", 1.0, f"Anomaly model registered [OK] ({model_info.model_id})")
         return model_info
+
+    def train_yolo(
+        self,
+        product_id: str,
+        mode: str = "item",
+        weights: str = "yolo11n.pt",
+        epochs: int = 50,
+        image_size: int = 640,
+        batch_size: int = 8,
+        patience: int = 15,
+        val_split: float = 0.15,
+        test_split: float = 0.15,
+        seed: int = 42,
+        progress_callback: Optional[Callable] = None,
+    ) -> ModelInfo:
+        """
+        Fine-tune a YOLO detector and register it.
+
+        Weights are chosen on val, the decision threshold is calibrated on val,
+        and every reported metric comes from the untouched test split.
+        """
+        import csv
+        import tempfile
+
+        from ml.yolo_dataset import build_yolo_dataset
+        from ml.yolo_detector import YoloInspector, _import_yolo
+
+        def _report(stage: str, progress: float, message: str) -> None:
+            logger.info("[%s] %.0f%% — %s", stage, progress * 100, message)
+            if progress_callback:
+                progress_callback(stage, progress, message)
+
+        YOLO = _import_yolo()
+
+        _report("validate", 0.0, "Validating dataset...")
+        dataset_info = self.dataset_manager.get_dataset_info(product_id)
+        report = self.dataset_validator.validate(dataset_info)
+        if not report.is_valid:
+            raise ValueError("Dataset validation failed:\n" + "\n".join(report.errors))
+
+        _report("split", 0.0, f"Building YOLO dataset ({mode} mode)...")
+        root = dataset_info.good_dir.parent
+        dataset = build_yolo_dataset(
+            self.dataset_manager.list_images(product_id, "good"),
+            self.dataset_manager.list_images(product_id, "bad"),
+            labels_dir=root / "labels",
+            out_dir=root / "yolo_dataset",
+            mode=mode, val=val_split, test=test_split, seed=seed,
+        )
+        for reason in dataset.skipped:
+            logger.warning("Skipped %s", reason)
+        sizes = ", ".join(f"{k}={len(v)}" for k, v in dataset.splits.items())
+        _report("split", 1.0, f"{sizes}, skipped={len(dataset.skipped)}, duplicates={dataset.duplicates}")
+
+        # Bare names like "yolo11n.pt" are official weights: download once, then reuse.
+        weights_path = Path(weights)
+        if weights_path.name == weights and not weights_path.exists():
+            weights_path = self.model_registry.models_root / "_pretrained" / weights
+            weights_path.parent.mkdir(parents=True, exist_ok=True)
+        _report("model", 0.0, f"Loading {weights}...")
+        model = YOLO(str(weights_path))
+
+        def _on_epoch(trainer) -> None:
+            done = trainer.epoch + 1
+            score = trainer.metrics.get("metrics/mAP50(B)", 0.0)
+            _report("train", done / trainer.epochs, f"Epoch {done}/{trainer.epochs} | val mAP50: {score:.3f}")
+
+        model.add_callback("on_fit_epoch_end", _on_epoch)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            _report("train", 0.0, "Starting YOLO training...")
+            model.train(
+                data=str(dataset.yaml_path), epochs=epochs, imgsz=image_size,
+                batch=batch_size, patience=patience, device=self.device, seed=seed,
+                project=tmp, name="run", plots=False, verbose=False,
+                workers=0 if sys.platform == "win32" else 4,
+            )
+            run_dir = Path(tmp) / "run"
+            best = run_dir / "weights" / "best.pt"
+
+            with open(run_dir / "results.csv", newline="") as f:
+                rows = [{k.strip(): v for k, v in r.items()} for r in csv.DictReader(f)]
+
+            def _loss(row: dict, prefix: str) -> float:
+                return round(sum(float(v) for k, v in row.items()
+                                 if k.startswith(prefix) and k.endswith("_loss")), 4)
+
+            _report("evaluate", 0.0, "Calibrating on val, scoring on test...")
+            inspector = YoloInspector.from_checkpoint(best, image_size, self.device)
+            threshold = self._calibrate_yolo(self._predict_split(inspector, dataset.splits["val"]), mode)
+            metrics = self._score_yolo(self._predict_split(inspector, dataset.splits["test"]), threshold, mode)
+            boxes = YOLO(str(best)).val(
+                data=str(dataset.yaml_path), split="test", imgsz=image_size, batch=batch_size,
+                device=self.device, plots=False, verbose=False, project=tmp, name="test", workers=0,
+            ).box
+            metrics.map50, metrics.map50_95 = round(float(boxes.map50), 4), round(float(boxes.map), 4)
+            metrics.loss_history = [_loss(r, "train/") for r in rows]
+            metrics.val_loss_history = [_loss(r, "val/") for r in rows]
+            metrics.val_loss = min(metrics.val_loss_history, default=0.0)
+
+            model_info = self.model_registry.register_model(
+                product_id=product_id,
+                model_state=None,
+                artifact_path=best,
+                config=TrainingConfig(
+                    epochs=epochs, batch_size=batch_size, image_size=image_size,
+                    backbone=Path(weights).stem, patience=patience, threshold=threshold,
+                    train_split=round(1 - val_split - test_split, 4),
+                    val_split=val_split, test_split=test_split, yolo_mode=mode,
+                ),
+                metrics=metrics,
+                dataset_snapshot=self.dataset_manager.get_dataset_info(product_id),
+                model_type="yolo",
+            )
+
+        _report("register", 1.0, f"YOLO model registered [OK] ({model_info.model_id})")
+        return model_info
+
+    @staticmethod
+    def _predict_split(inspector, samples: list) -> list:
+        """Run the detector on [(path, label)] -> [(prediction, is_bad)]."""
+        results = []
+        for path, label in samples:
+            with Image.open(path) as img:
+                results.append((inspector.predict_image(img), label == "bad"))
+        return results
+
+    @staticmethod
+    def _score_yolo(results: list, threshold: float, mode: str) -> TrainingMetrics:
+        """
+        Whole-image pass/fail metrics, Positive = defective.
+
+        Anything not PASSed counts as rejected, REVIEW and "no product found"
+        included, because that is what the conveyor does with it.
+        """
+        engine = DecisionEngine(*decision_cutoffs(mode, threshold))
+        tn = fp = fn = tp = 0
+        for prediction, is_bad in results:
+            rejected = engine.decide(prediction) != InspectionResult.PASS
+            tp += rejected and is_bad
+            fp += rejected and not is_bad
+            fn += not rejected and is_bad
+            tn += not rejected and not is_bad
+        precision = tp / (tp + fp) if tp + fp else 0.0
+        recall = tp / (tp + fn) if tp + fn else 0.0
+        f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+        return TrainingMetrics(
+            accuracy=round((tp + tn) / max(len(results), 1), 4),
+            precision=round(precision, 4),
+            recall=round(recall, 4),
+            f1_score=round(f1, 4),
+            confusion_matrix=[[int(tn), int(fp)], [int(fn), int(tp)]],
+            roc_auc=round(float(roc_auc_score(
+                [int(b) for _, b in results],
+                # Rank by "how far from a pass" so missing products are not scored as good.
+                [1.0 - p.probabilities["GOOD"] for p, _ in results],
+            )), 4),
+        )
+
+    @classmethod
+    def _calibrate_yolo(cls, results: list, mode: str) -> float:
+        """Best-F1 cutoff on val; ties go to the one nearest 0.5."""
+        grid = [round(0.25 + 0.05 * i, 2) for i in range(11)]
+        return max(grid, key=lambda t: (cls._score_yolo(results, t, mode).f1_score, -abs(t - 0.5)))
 
     def _build_dataloaders(
         self,

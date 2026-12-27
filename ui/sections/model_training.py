@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import time
+from pathlib import Path
 import matplotlib.pyplot as plt
 import streamlit as st
 
@@ -16,7 +17,7 @@ from ui.components import (
 )
 
 
-def _plot_loss_chart(loss_history: list[float], val_loss_history: list[float]) -> None:
+def _plot_loss_chart(loss_history: list[float], val_loss_history: list[float], ylabel: str) -> None:
     """Render a crisp light-theme loss curve from real recorded training history."""
     fig, ax = plt.subplots(figsize=(6.4, 2.75), dpi=130)
     fig.patch.set_facecolor("#FFFFFF")
@@ -28,7 +29,7 @@ def _plot_loss_chart(loss_history: list[float], val_loss_history: list[float]) -
         ax.plot(epochs, val_loss_history, color="#9333EA", linewidth=2.0, linestyle="--", marker="s", markersize=3.8, label="Val Loss")
 
     ax.set_xlabel("Epoch", fontsize=9, color="#475569")
-    ax.set_ylabel("Cross-Entropy Loss", fontsize=9, color="#475569")
+    ax.set_ylabel(ylabel, fontsize=9, color="#475569")
     ax.grid(True, linestyle="-", linewidth=0.6, color="#E2E8F0")
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -39,6 +40,32 @@ def _plot_loss_chart(loss_history: list[float], val_loss_history: list[float]) -
     fig.tight_layout()
     st.pyplot(fig, use_container_width=True)
     plt.close(fig)
+
+
+def _render_yolo_mode(app, product_id: str) -> str:
+    """Pick item/defect mode; defect mode also accepts YOLO label uploads."""
+    choice = st.radio(
+        "What should YOLO box?",
+        ["Whole product, good or bad (automatic boxes)", "The defects themselves (needs hand-drawn boxes)"],
+        horizontal=True,
+        key=f"yolo_mode_{product_id}",
+    )
+    if choice.startswith("Whole"):
+        return "item"
+
+    labels_dir = app.dataset_mgr.file_storage.get_product_root(product_id) / "labels"
+    uploads = st.file_uploader(
+        "YOLO label files for the BAD images, plus classes.txt",
+        type=["txt"], accept_multiple_files=True, key=f"yolo_labels_{product_id}",
+    )
+    if uploads:
+        labels_dir.mkdir(parents=True, exist_ok=True)
+        for up in uploads:
+            (labels_dir / Path(up.name).name).write_bytes(up.getvalue())
+    bad = {p.stem for p in app.dataset_mgr.list_images(product_id, "bad")}
+    have = {p.stem for p in labels_dir.glob("*.txt")} if labels_dir.exists() else set()
+    st.caption(f"Labelled BAD images: {len(bad & have)}/{len(bad)} | classes.txt: {'found' if 'classes' in have else 'missing'}")
+    return "defect"
 
 
 def render_model_training(app, product_id: str, ds_summary, validation, get_cached_validation) -> None:
@@ -95,14 +122,15 @@ def render_model_training(app, product_id: str, ds_summary, validation, get_cach
                 sel_m_name = st.selectbox(
                     "Select Trained Model",
                     list(model_dict.keys()),
-                    index=len(model_dict) - 1,
+                    index=0,
                     key=f"tune_m_sel_{product_id}",
                 )
                 selected_m = model_dict[sel_m_name]
                 m_metrics = selected_m.metrics
 
                 if m_metrics and getattr(m_metrics, "loss_history", None):
-                    _plot_loss_chart(m_metrics.loss_history, getattr(m_metrics, "val_loss_history", []))
+                    _plot_loss_chart(m_metrics.loss_history, getattr(m_metrics, "val_loss_history", []),
+                                     "Box + Class + DFL Loss" if selected_m.model_type == "yolo" else "Cross-Entropy Loss")
                 else:
                     st.caption("Loss curve history is not stored for this model type or checkpoint.")
 
@@ -111,9 +139,11 @@ def render_model_training(app, product_id: str, ds_summary, validation, get_cach
                     mc1.metric("Accuracy", f"{m_metrics.accuracy:.2%}")
                     mc2.metric("Precision", f"{m_metrics.precision:.2%}")
                     mc3.metric("Recall", f"{m_metrics.recall:.2%}")
-                    mc4, mc5, _ = st.columns(3)
+                    mc4, mc5, mc6 = st.columns(3)
                     mc4.metric("F1 Score", f"{m_metrics.f1_score:.4f}")
                     mc5.metric("ROC-AUC", f"{getattr(m_metrics, 'roc_auc', 0.0):.4f}")
+                    if m_metrics.map50 is not None:
+                        mc6.metric("Box mAP50", f"{m_metrics.map50:.4f}")
                     render_confusion_matrix(m_metrics.confusion_matrix)
 
     with col_status:
@@ -181,15 +211,17 @@ def render_model_training(app, product_id: str, ds_summary, validation, get_cach
             [
                 "Supervised Binary Classifier (Requires both GOOD and BAD images)",
                 "Small-Data Anomaly Detector (PatchCore/PaDiM — Learns from GOOD images only)",
+                "YOLO Object Detector (Finds and boxes each product or defect)",
             ],
             horizontal=True,
             key=f"m_arch_choice_{product_id}",
             label_visibility="collapsed",
         )
         is_anomaly_mode = "Anomaly" in model_type_choice
+        is_yolo_mode = "YOLO" in model_type_choice
 
         if not is_anomaly_mode and not validation.is_trainable:
-            st.error(f"Cannot start Supervised Classifier training: {validation.rejection_reason}")
+            st.error(f"Cannot start supervised training: {validation.rejection_reason}")
             st.info("If you only have GOOD images, switch to Small-Data Anomaly Detector above.")
             return
 
@@ -197,7 +229,14 @@ def render_model_training(app, product_id: str, ds_summary, validation, get_cach
             st.error(f"Anomaly detector requires at least 3 GOOD images. Found {ds_summary.good_count}.")
             return
 
-        if is_anomaly_mode:
+        if is_yolo_mode:
+            yolo_mode = _render_yolo_mode(app, product_id)
+            col1, col2, col3, col4 = st.columns(4, gap="medium")
+            backbone = col1.selectbox("YOLO Weights", ["yolo11n.pt", "yolo11s.pt", "yolov8n.pt"], key=f"yw_{product_id}")
+            epochs = col2.slider("Training Epochs", 10, 200, 50, 10, key=f"yep_{product_id}")
+            batch_size = col3.select_slider("Batch Size", options=[4, 8, 16, 32], value=8, key=f"ybs_{product_id}")
+            image_size = col4.select_slider("Image Size", options=[320, 480, 640], value=640, key=f"yis_{product_id}")
+        elif is_anomaly_mode:
             col1, col2, col3 = st.columns(3, gap="medium")
             with col1:
                 backbone = st.selectbox(
@@ -237,6 +276,8 @@ def render_model_training(app, product_id: str, ds_summary, validation, get_cach
                 )
 
         btn_label = "Train Anomaly Detector (GOOD-only)" if is_anomaly_mode else "Start Training Binary Classifier"
+        if is_yolo_mode:
+            btn_label = "Start Training YOLO Detector"
         if st.button(btn_label, use_container_width=True, type="primary", key=f"train_btn_{product_id}"):
             progress_bar = st.progress(0.0)
             status_text = st.empty()
@@ -248,7 +289,20 @@ def render_model_training(app, product_id: str, ds_summary, validation, get_cach
             with st.spinner("Training local inspection model..."):
                 t_start = time.time()
                 try:
-                    if is_anomaly_mode:
+                    if is_yolo_mode:
+                        model_info = app.training_engine.train_yolo(
+                            product_id=product_id,
+                            mode=yolo_mode,
+                            weights=backbone,
+                            epochs=epochs,
+                            image_size=image_size,
+                            batch_size=batch_size,
+                            progress_callback=on_progress,
+                        )
+                        preview = ds_summary.good_dir.parent / "yolo_dataset" / "autolabel_preview.jpg"
+                        if yolo_mode == "item" and preview.exists():
+                            st.image(str(preview), caption="Check these automatic boxes. Wrong boxes mean a wrong model.")
+                    elif is_anomaly_mode:
                         model_info = app.training_engine.train_anomaly(
                             product_id=product_id,
                             backbone=backbone,

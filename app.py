@@ -29,7 +29,7 @@ st.set_page_config(
 
 NAV_SECTIONS = [
     ("dataset", "Dataset Management", "Upload GOOD/BAD examples, capture samples, and review dataset balance."),
-    ("training", "AI Model Training", "Validate data, train supervised classifiers or anomaly models, and tune thresholds."),
+    ("training", "AI Model Training", "Validate data, train classifiers, anomaly models or YOLO detectors, and tune thresholds."),
     ("test", "Test Inspection", "Verify single images with defect probabilities, heatmaps, and auditor overrides."),
     ("live", "Live Inspection", "Stream high-FPS USB camera inspection synchronized with the ESP32 conveyor."),
     ("audit", "Audit & Analytics", "Inspect historical verdicts, filter results, and export CSV audit logs."),
@@ -116,7 +116,7 @@ def main() -> None:
     validation = get_cached_validation(app, selected_product_id, ds_summary)
     models = app.model_registry.list_models(selected_product_id)
     trained_models = [m for m in models if m.status in (ModelStatus.READY, ModelStatus.TRAINED)]
-    latest_model_id = trained_models[-1].model_id if trained_models else None
+    latest_model_id = trained_models[0].model_id if trained_models else None
 
     sec_meta = {k: (title, sub) for k, title, sub in NAV_SECTIONS}
     page_title, page_sub = sec_meta.get(active_section, NAV_SECTIONS[0][1:])

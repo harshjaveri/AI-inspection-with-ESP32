@@ -10,6 +10,7 @@ Each product can have multiple model versions. The registry handles:
 
 from __future__ import annotations
 
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -57,11 +58,12 @@ class ModelRegistry:
     def register_model(
         self,
         product_id: str,
-        model_state: dict,
+        model_state: dict | None,
         config: TrainingConfig,
         metrics: TrainingMetrics,
         dataset_snapshot: DatasetInfo,
         model_type: str = "classifier",
+        artifact_path: Path | None = None,
     ) -> ModelInfo:
         """
         Save a trained model and its metadata.
@@ -73,7 +75,8 @@ class ModelRegistry:
             config: Training configuration used.
             metrics: Evaluation metrics.
             dataset_snapshot: Dataset info at time of training.
-            model_type: Model algorithm type ('classifier' or 'anomaly').
+            model_type: Model algorithm type ('classifier', 'anomaly' or 'yolo').
+            artifact_path: Finished checkpoint file to copy instead of saving model_state.
 
         Returns:
             The registered ModelInfo.
@@ -90,7 +93,10 @@ class ModelRegistry:
         model_path = model_dir / "model.pt"
 
         # Save weights
-        torch.save(model_state, model_path)
+        if artifact_path is not None:
+            shutil.copy2(artifact_path, model_path)
+        else:
+            torch.save(model_state, model_path)
         logger.info("Saved model weights to %s", model_path)
 
         # Save metadata to database
@@ -190,7 +196,6 @@ class ModelRegistry:
             # Delete model file
             if model_info.model_path and model_info.model_path.exists():
                 model_dir = model_info.model_path.parent
-                import shutil
                 shutil.rmtree(model_dir, ignore_errors=True)
                 logger.info("Deleted model files at %s", model_dir)
         except KeyError:

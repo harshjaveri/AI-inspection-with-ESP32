@@ -12,3 +12,4 @@ tqdm>=4.65
 pytest>=7.0
 opencv-python>=4.8
 pyserial>=3.5
+ultralytics>=8.3

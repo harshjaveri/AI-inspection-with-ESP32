@@ -17,6 +17,7 @@ from PIL import Image
 from config.logging_config import get_logger
 from core.model_registry import ModelRegistry
 from core.prediction_processor import PredictionProcessor
+from ml.base_model import BaseInspectionModel
 from ml.classifier import BinaryClassifier
 from ml.transforms import get_inference_transforms
 from ml.utils import select_device
@@ -85,6 +86,13 @@ class InferenceEngine:
                     checkpoint_path=model_info.model_path,
                     device=self.device,
                 )
+            elif m_type == "yolo":
+                from ml.yolo_detector import YoloInspector
+                self._model = YoloInspector.from_checkpoint(
+                    checkpoint_path=model_info.model_path,
+                    image_size=config.image_size,
+                    device=self.device,
+                )
             else:
                 try:
                     self._model = BinaryClassifier.from_checkpoint(
@@ -142,9 +150,8 @@ class InferenceEngine:
                 "No model loaded. Call load_model() first."
             )
 
-        # Handle anomaly detector
-        from ml.anomaly_detector import PatchAnomalyDetector
-        if isinstance(self._model, PatchAnomalyDetector):
+        # Anomaly detector and YOLO do their own pre/post-processing
+        if isinstance(self._model, BaseInspectionModel):
             pil_image = self._to_pil(image)
             return self._model.predict_image(pil_image)
 

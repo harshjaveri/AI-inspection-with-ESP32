@@ -1,6 +1,6 @@
 # AI Visual Quality Inspection & ESP32 Conveyor System
 
-End-to-end visual defect detection and automated physical sorting platform combining **PyTorch / timm** deep learning (`ResNet18`, `EfficientNet-B0`, `MobileNetV3-Small`), unsupervised **PaDiM/PatchCore-style** anomaly detection, OpenCV contour tracking, and **ESP32** dual-motor conveyor control.
+End-to-end visual defect detection and automated physical sorting platform combining **PyTorch / timm** deep learning (`ResNet18`, `EfficientNet-B0`, `MobileNetV3-Small`), unsupervised **PaDiM/PatchCore-style** anomaly detection, **YOLO** object detection, OpenCV contour tracking, and **ESP32** dual-motor conveyor control.
 
 Users create product profiles in a Streamlit dashboard, upload or capture `GOOD` (flawless) and `BAD` (defective) images without bounding-box annotations, train models locally on CUDA GPU or CPU, and run live closed-loop sorting over USB serial (`COM` / `/dev/ttyUSB*`).
 
@@ -14,6 +14,7 @@ Users create product profiles in a Streamlit dashboard, upload or capture `GOOD`
 2. **Local Model Training & Anomaly Detection**
    - Supervised binary transfer learning (`resnet18`, `efficientnet_b0`, `mobilenetv3_small_100`) with early stopping and data augmentations.
    - Unsupervised `GOOD`-only spatial anomaly heatmaps via multi-scale ResNet patch distributions (`ml/anomaly_detector.py`).
+   - YOLO detection (`ml/yolo_detector.py`) that boxes each product as good/bad, or boxes the defects themselves.
    - Held-out evaluation metrics: Accuracy, Precision, Recall, F1-Score, ROC-AUC, and Confusion Matrix.
 3. **Real-Time Conveyor Vision & Hardware Control**
    - Non-blocking dual-thread capture and CUDA inference (`core/live_vision_worker.py`) serving a loopback MJPEG HUD (`~30 FPS`).
@@ -87,7 +88,33 @@ python -m scripts.test_esp32_hardware --port COM3
 python -m scripts.generate_synthetic_dataset --product metal-washer --good 20 --bad 20
 ```
 
-### 5. Run Tests
+### 5. YOLO Detection
+
+| Mode | YOLO boxes | Labelling work | Use when |
+| :--- | :--- | :--- | :--- |
+| `item` (default) | each product, as `good` or `bad` | none, boxes are found automatically | the product sits on a plain background |
+| `defect` | each defect, by type | draw boxes on every BAD image | you must show *where* the defect is |
+
+```bash
+python -m scripts.train_cli --product ballpoint-pen --type yolo --epochs 50
+python -m scripts.inspect_cli --product ballpoint-pen --dir path/to/images/ --save-dir results/
+python live_inspect.py --product ballpoint-pen --esp32
+```
+
+**Item mode:** after training, open `data/products/<product>/yolo_dataset/autolabel_preview.jpg`. If the boxes are wrong, the model is wrong. Images where the product cannot be separated from the background are skipped and listed in the log.
+
+**Defect mode:** draw boxes in a tool that exports YOLO format (LabelImg, Label Studio, Roboflow). Put `<image-name>.txt` for each BAD image, plus `classes.txt` (one defect name per line), in `data/products/<product>/labels/`, then add `--yolo-mode defect`. BAD images without a label file are skipped.
+
+**Verdicts**
+- Any bad product, or any defect box over the threshold, is REJECT. One bad item in view rejects the frame.
+- Item mode never passes an empty or uncertain view. On an ESP32 trigger those are sent to the reject chute.
+- Defect mode passes a triggered frame when no defect is found, so it cannot tell a flawless product from a missing one.
+
+**Evaluation:** data is split 70/15/15. The threshold is tuned on validation; reported metrics use only the test split. A small test split is a rough estimate: in a synthetic trial, a model scoring 100% on 24 test images caught only 80 of 100 defects in fresh ones. Aim for 100+ test images. Exact duplicate files are removed first, but neighbouring frames from one video are not: put different physical items in your test photos, or scores will look too good.
+
+The ESP32 firmware and serial protocol are unchanged.
+
+### 6. Run Tests
 
 ```bash
 python -m pytest -q
@@ -101,3 +128,9 @@ python -m pytest -q
 | :--- | :--- |
 | **Harsh Javeri** ([@harshjaveri](https://github.com/harshjaveri)) | Software, AI Vision Pipeline & System Integration |
 | **Arpan Topiwala** | Hardware, Conveyor Assembly & ESP32 Electronics |
+
+---
+
+## License Note
+
+This project is MIT licensed. The optional `ultralytics` package and its pretrained YOLO weights are **AGPL-3.0**: distributing or hosting a version that uses them carries AGPL obligations unless you hold an Ultralytics Enterprise licence.

@@ -5,8 +5,12 @@ from __future__ import annotations
 import html
 import time
 from typing import Optional
-from PIL import Image
+import cv2
+import numpy as np
+from PIL import Image, ImageOps
 import streamlit as st
+
+from core.detection_overlay import draw_detections
 
 from models.data_models import ModelInfo
 from models.enums import InspectionResult, ModelStatus
@@ -31,7 +35,7 @@ def render_test_inspection(app, product_id: str, get_inference_lock) -> None:
             sel_name = st.selectbox(
                 "Selected Inspection Model",
                 options=list(model_options.keys()),
-                index=len(model_options) - 1,
+                index=0,
                 key=f"insp_model_sel_{product_id}",
             )
             selected_model: ModelInfo = model_options[sel_name]
@@ -195,8 +199,15 @@ def render_test_inspection(app, product_id: str, get_inference_lock) -> None:
 
         with res_c3:
             with st.container(border=True):
-                render_section_heading("Defect Heatmap")
-                if heatmap is not None and img_to_inspect:
+                detections = rec.prediction.detections if rec.prediction else None
+                render_section_heading("Defect Heatmap" if detections is None else "YOLO Detections")
+                if detections is not None and img_to_inspect:
+                    upright = ImageOps.exif_transpose(img_to_inspect).convert("RGB")
+                    boxed = draw_detections(cv2.cvtColor(np.array(upright), cv2.COLOR_RGB2BGR), detections)
+                    shown = [d for d in detections if d.confidence >= 0.25]
+                    st.image(cv2.cvtColor(boxed, cv2.COLOR_BGR2RGB), use_container_width=True)
+                    st.caption(", ".join(f"{d.label} {d.confidence:.0%}" for d in shown) or "Nothing detected.")
+                elif heatmap is not None and img_to_inspect:
                     overlay_img = create_heatmap_overlay(img_to_inspect, heatmap)
                     st.image(overlay_img, caption="Spatial Anomaly Localization", use_container_width=True)
                 else:
